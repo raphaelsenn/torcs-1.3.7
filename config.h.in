@@ -6,83 +6,83 @@
 /* Define to 1 if you have the <inttypes.h> header file. */
 #undef HAVE_INTTYPES_H
 
-/* Define to 1 if you have the `dl' library (-ldl). */
+/* Define to 1 if you have the 'dl' library (-ldl). */
 #undef HAVE_LIBDL
 
-/* Define to 1 if you have the `GL' library (-lGL). */
+/* Define to 1 if you have the 'GL' library (-lGL). */
 #undef HAVE_LIBGL
 
-/* Define to 1 if you have the `GLU' library (-lGLU). */
+/* Define to 1 if you have the 'GLU' library (-lGLU). */
 #undef HAVE_LIBGLU
 
-/* Define to 1 if you have the `glut' library (-lglut). */
+/* Define to 1 if you have the 'glut' library (-lglut). */
 #undef HAVE_LIBGLUT
 
-/* Define to 1 if you have the `ICE' library (-lICE). */
+/* Define to 1 if you have the 'ICE' library (-lICE). */
 #undef HAVE_LIBICE
 
-/* Define to 1 if you have the `m' library (-lm). */
+/* Define to 1 if you have the 'm' library (-lm). */
 #undef HAVE_LIBM
 
-/* Define to 1 if you have the `plibjs' library (-lplibjs). */
+/* Define to 1 if you have the 'plibjs' library (-lplibjs). */
 #undef HAVE_LIBPLIBJS
 
-/* Define to 1 if you have the `plibsg' library (-lplibsg). */
+/* Define to 1 if you have the 'plibsg' library (-lplibsg). */
 #undef HAVE_LIBPLIBSG
 
-/* Define to 1 if you have the `plibsl' library (-lplibsl). */
+/* Define to 1 if you have the 'plibsl' library (-lplibsl). */
 #undef HAVE_LIBPLIBSL
 
-/* Define to 1 if you have the `plibsm' library (-lplibsm). */
+/* Define to 1 if you have the 'plibsm' library (-lplibsm). */
 #undef HAVE_LIBPLIBSM
 
-/* Define to 1 if you have the `plibssg' library (-lplibssg). */
+/* Define to 1 if you have the 'plibssg' library (-lplibssg). */
 #undef HAVE_LIBPLIBSSG
 
-/* Define to 1 if you have the `plibssgaux' library (-lplibssgaux). */
+/* Define to 1 if you have the 'plibssgaux' library (-lplibssgaux). */
 #undef HAVE_LIBPLIBSSGAUX
 
-/* Define to 1 if you have the `plibul' library (-lplibul). */
+/* Define to 1 if you have the 'plibul' library (-lplibul). */
 #undef HAVE_LIBPLIBUL
 
-/* Define to 1 if you have the `png' library (-lpng). */
+/* Define to 1 if you have the 'png' library (-lpng). */
 #undef HAVE_LIBPNG
 
-/* Define to 1 if you have the `SM' library (-lSM). */
+/* Define to 1 if you have the 'SM' library (-lSM). */
 #undef HAVE_LIBSM
 
-/* Define to 1 if you have the `X11' library (-lX11). */
+/* Define to 1 if you have the 'X11' library (-lX11). */
 #undef HAVE_LIBX11
 
-/* Define to 1 if you have the `Xext' library (-lXext). */
+/* Define to 1 if you have the 'Xext' library (-lXext). */
 #undef HAVE_LIBXEXT
 
-/* Define to 1 if you have the `Xi' library (-lXi). */
+/* Define to 1 if you have the 'Xi' library (-lXi). */
 #undef HAVE_LIBXI
 
-/* Define to 1 if you have the `Xmu' library (-lXmu). */
+/* Define to 1 if you have the 'Xmu' library (-lXmu). */
 #undef HAVE_LIBXMU
 
-/* Define to 1 if you have the `Xrandr' library (-lXrandr). */
+/* Define to 1 if you have the 'Xrandr' library (-lXrandr). */
 #undef HAVE_LIBXRANDR
 
-/* Define to 1 if you have the `Xrender' library (-lXrender). */
+/* Define to 1 if you have the 'Xrender' library (-lXrender). */
 #undef HAVE_LIBXRENDER
 
-/* Define to 1 if you have the `Xt' library (-lXt). */
+/* Define to 1 if you have the 'Xt' library (-lXt). */
 #undef HAVE_LIBXT
 
-/* Define to 1 if you have the `Xxf86vm' library (-lXxf86vm). */
+/* Define to 1 if you have the 'Xxf86vm' library (-lXxf86vm). */
 #undef HAVE_LIBXXF86VM
 
-/* Define to 1 if you have the `z' library (-lz). */
+/* Define to 1 if you have the 'z' library (-lz). */
 #undef HAVE_LIBZ
-
-/* Define to 1 if you have the <memory.h> header file. */
-#undef HAVE_MEMORY_H
 
 /* Define to 1 if you have the <stdint.h> header file. */
 #undef HAVE_STDINT_H
+
+/* Define to 1 if you have the <stdio.h> header file. */
+#undef HAVE_STDIO_H
 
 /* Define to 1 if you have the <stdlib.h> header file. */
 #undef HAVE_STDLIB_H
@@ -93,11 +93,14 @@
 /* Define to 1 if you have the <string.h> header file. */
 #undef HAVE_STRING_H
 
-/* Define to 1 if you have the `strndup' function. */
+/* Define to 1 if you have the 'strndup' function. */
 #undef HAVE_STRNDUP
 
 /* Define to 1 if you have the <sys/stat.h> header file. */
 #undef HAVE_SYS_STAT_H
+
+/* Define to 1 if you have the <sys/time.h> header file. */
+#undef HAVE_SYS_TIME_H
 
 /* Define to 1 if you have the <sys/types.h> header file. */
 #undef HAVE_SYS_TYPES_H
@@ -126,10 +129,13 @@
 /* Define to the version of this package. */
 #undef PACKAGE_VERSION
 
-/* Define to 1 if you have the ANSI C header files. */
+/* Define to 1 if all of the C89 standard headers exist (not just the ones
+   required in a freestanding environment). This macro is provided for
+   backward compatibility; new code need not use it. */
 #undef STDC_HEADERS
 
-/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. */
+/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. This
+   macro is obsolete. */
 #undef TIME_WITH_SYS_TIME
 
 /* Version number of package */
@@ -147,10 +153,10 @@
 # endif
 #endif
 
-/* Define to empty if `const' does not conform to ANSI C. */
+/* Define to empty if 'const' does not conform to ANSI C. */
 #undef const
 
-/* Define to `__inline__' or `__inline' if that's what the C compiler
+/* Define to '__inline__' or '__inline' if that's what the C compiler
    calls it, or to nothing if 'inline' is not supported under any name.  */
 #ifndef __cplusplus
 #undef inline

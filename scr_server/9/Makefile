@@ -4,7 +4,7 @@
 #    created              : Sat Mar 18 23:11:09 CET 2000
 #    copyright            : (C) 2000 by Eric Espie                         
 #    email                : torcs@free.fr   
-#    version              : $Id: Makefile,v 1.5 2002/06/30 20:20:08 torcs Exp $                                  
+#    version              : $Id: Makefile,v 1.6 2002/12/01 00:47:01 scr_server Exp $                                  
 #
 ##############################################################################
 #

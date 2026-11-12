@@ -37,6 +37,9 @@
 #include "CarControl.h"
 #include "ObstacleSensors.h"
 
+// Tita racing-line planner
+#include "../tita/berniw.h"
+
 #ifdef _WIN32
 typedef sockaddr_in tSockAddrIn;
 typedef int socklen_t;
@@ -60,7 +63,7 @@ typedef struct sockaddr_in tSockAddrIn;
 #define UDP_LISTEN_PORT 3001
 #define UDP_ID "SCR"
 #define UDP_DEFAULT_TIMEOUT 10000
-#define UDP_MSGLEN 1000
+#define UDP_MSGLEN 4096
 //#define __UDP_SERVER_VERBOSE__
 /************************/
 
@@ -95,6 +98,13 @@ static char *trackName;
 static tTrack	*curTrack;
 static int RESTARTING[NBBOTS];
 
+// Tita planner state. TrackDesc is shared for the current TORCS track.
+// MyCar and OtherCar are per SCR bot (because each bot has its own car pointer/state (i think)).
+static TrackDesc* titaTrackDesc = NULL;
+static MyCar* titaMyCar[NBBOTS] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+static OtherCar* titaOtherCars[NBBOTS] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+static double titaCurrentTime[NBBOTS] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
 static void initTrack(int index, tTrack* track, void *carHandle, void **carParmHandle, tSituation *s);
 static void newrace(int index, tCarElt* car, tSituation *s);
 static void drive(int index, tCarElt* car, tSituation *s);
@@ -103,6 +113,12 @@ static void shutdown(int index);
 static int  InitFuncPt(int index, void *pt);
 
 static double normRand(double avg,double std);
+static double segmentCurvature(const tTrackSeg* seg);
+static double lookaheadCurvature(const tCarElt* car, double lookaheadDist);
+static bool sampleTitaPathPoint(MyCar* myc, Pathfinder* mpf, double lookaheadDist, double* x, double* y);
+static double lookaheadTitaCurvatureSplineLike(MyCar* myc, Pathfinder* mpf, double lookaheadDist);
+static void cleanupTitaBot(int index);
+static void cleanupTitaAll(void);
 
 /**** variables for UDP ***/
 static int listenSocket[NBBOTS];
@@ -185,6 +201,17 @@ initTrack(int index, tTrack* track, void *carHandle, void **carParmHandle, tSitu
 {
     curTrack = track;
     *carParmHandle = NULL;
+
+    // Build Titas 1 m resolution track description once per track.
+    // If TORCS switches track, all old Tita state must go away because
+    // Pathfinder keeps path buffers that belong to the old TrackDesc.
+    if ((titaTrackDesc != NULL) && (titaTrackDesc->getTorcsTrack() != track)) {
+        cleanupTitaAll();
+    }
+    if (titaTrackDesc == NULL) {
+        titaTrackDesc = new TrackDesc(track);
+    }
+
 #ifdef _PRINT_RACE_RESULTS__
     trackName = strrchr(track->filename, '/') + 1;
 #endif
@@ -317,6 +344,19 @@ newrace(int index, tCarElt* car, tSituation *s)
 	}
     // Initialization of opponents sensors
     oppSens[index] = new ObstacleSensors(36, curTrack, car, s, (int) __SENSORS_RANGE__);
+
+    // Initialize Tita planner for this SCR bot.
+    // MyCar constructs a Pathfinder and precomputes the static optimal path.
+    cleanupTitaBot(index);
+    if (titaTrackDesc == NULL) {
+        titaTrackDesc = new TrackDesc(curTrack);
+    }
+    titaOtherCars[index] = new OtherCar[s->_ncars];
+    for (int i = 0; i < s->_ncars; i++) {
+        titaOtherCars[index][i].init(titaTrackDesc, s->cars[i], s);
+    }
+    titaMyCar[index] = new MyCar(titaTrackDesc, car, s);
+    titaCurrentTime[index] = s->currentTime;
 
     prevDist[index]=-1;
 }
@@ -470,10 +510,275 @@ drive(int index, tCarElt* car, tSituation *s)
 
     distRaced[index] += curDistRaced;
 
+    // Look ahead curvature variables.
+    float curv0 = 0.0f;
+    float curv25 = 0.0f;
+    float curv50 = 0.0f;
+    float curv75 = 0.0f;
+    float curv100 = 0.0f;
+    float curv125 = 0.0f;
+    float curv150 = 0.0f;
+    float curv175 = 0.0f;
+    float curv200 = 0.0f;
+    float curv225 = 0.0f;
+    float curv250 = 0.0f;
+    float curv275 = 0.0f;
+
+    // Tita racing-line observations.
+    // trackPos convention matches SCR: normalized lateral position, about [-1, +1],
+    // positive to the right of the center line.
+    float titaLineTrackPos = 0.0f;       // Tita path at current path segment, normalized.
+    float titaTargetTrackPos = 0.0f;     // Tita steering target ahead, normalized.
+    float titaLineError = 0.0f;          // current SCR trackPos - titaLineTrackPos.
+    float titaTargetAngle = 0.0f;        // angle from car yaw to Tita target point [rad].
+    float titaPathCurvature = 0.0f;      // curvature of Tita dynamic path at current segment [1/m].
+    float titaTargetSpeed = 0.0f;        // Tita max path speed at current segment [km/h].
+    float titaSteer = 0.0f;              // Tita teacher steer: +left, -right.
+    float titaGas = 0.0f;                // Tita teacher accel/gas command [0, 1].
+    float titaBrake = 0.0f;              // Tita teacher brake command [0, 1].
+    float titaValid = 0.0f;
+
+    if (titaTrackDesc != NULL && titaMyCar[index] != NULL && titaOtherCars[index] != NULL) {
+        MyCar* myc = titaMyCar[index];
+        Pathfinder* mpf = myc->getPathfinderPtr();
+
+        myc->update(titaTrackDesc, car, s);
+
+        if (titaCurrentTime[index] != s->currentTime) {
+            titaCurrentTime[index] = s->currentTime;
+            for (int i = 0; i < s->_ncars; i++) {
+                titaOtherCars[index][i].update();
+            }
+        }
+
+        // This is the same call Tita uses before steering. With one car, this is
+        // basically the optimized racing line; with opponents, it may become the
+        // dynamic avoidance/overtake path.
+        mpf->plan(myc->getCurrentSegId(), car, s, myc, titaOtherCars[index]);
+
+        // Assetto Corsa Gym-style look-ahead curvature:
+        // point-sampled curvature on the Tita/reference path.
+        curv0 = float(lookaheadTitaCurvatureSplineLike(myc, mpf,  0.0));
+        curv25 = float(lookaheadTitaCurvatureSplineLike(myc, mpf,  25.0));
+        curv50 = float(lookaheadTitaCurvatureSplineLike(myc, mpf,  50.0));
+        curv75 = float(lookaheadTitaCurvatureSplineLike(myc, mpf,  75.0));
+        curv100 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 100.0));
+        curv125 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 125.0));
+        curv150 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 150.0));
+        curv175 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 175.0));
+        curv200 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 200.0));
+        curv225 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 225.0));
+        curv250 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 250.0));
+        curv275 = float(lookaheadTitaCurvatureSplineLike(myc, mpf, 275.0));
+
+        int curId = myc->currentpathsegid;
+        int targetId = myc->destpathsegid;
+
+        vec2d* lineLoc = myc->dynpath->getLoc(curId);
+        vec2d* targetLoc = myc->dynpath->getLoc(targetId);
+
+        double lineWidth = titaTrackDesc->getSegmentPtr(curId)->getWidth();
+        double targetWidth = titaTrackDesc->getSegmentPtr(targetId)->getWidth();
+
+        if (lineWidth > 0.0 && targetWidth > 0.0) {
+            double lineMeters = titaTrackDesc->distToMiddle(curId, lineLoc);
+            double targetMeters = titaTrackDesc->distToMiddle(targetId, targetLoc);
+
+            titaLineTrackPos = float(2.0 * lineMeters / lineWidth);
+            titaTargetTrackPos = float(2.0 * targetMeters / targetWidth);
+            titaLineError = dist_to_middle - titaLineTrackPos;
+
+            titaTargetAngle = float(atan2(targetLoc->y - car->_pos_Y, targetLoc->x - car->_pos_X) - car->_yaw);
+            NORM_PI_PI(titaTargetAngle);
+
+            double r = myc->dynpath->getRadius(curId);
+            if (fabs(r) > 1e-9 && fabs(r) < RMAX) {
+                titaPathCurvature = float(1.0 / r);
+            }
+
+            double speedsqr = myc->dynpath->getSpeedsqr(curId);
+            if (speedsqr > 0.0) {
+                titaTargetSpeed = float(sqrt(speedsqr) * 3.6);
+            }
+
+            // ------------------------------------------------------------
+            // Tita teacher action: steer, gas, brake.
+            // This mirrors the normal Tita drive() logic but does NOT write
+            // to car->_steerCmd / car->_accelCmd / car->_brakeCmd.
+            // Tita/SCR steering convention: +1 = left, -1 = right.
+            // ------------------------------------------------------------
+            tdble b1 = 0.0;
+            tdble b2 = 0.0;
+            tdble b3 = 0.0;
+            tdble b4 = 0.0;
+            tdble b5 = 0.0;
+            tdble brake = 0.0;
+            tdble shiftaccel = 0.0;
+
+            // Steering: target point + proportional path-error correction + yaw-rate damping.
+            tdble teacherSteer = titaTargetAngle / car->_steerLock;
+
+            if (!mpf->getPitStop()) {
+                teacherSteer += MIN(myc->STEER_P_CONTROLLER_MAX,
+                                    myc->derror * myc->STEER_P_CONTROLLER_GAIN) * myc->getErrorSgn();
+                if (fabs(teacherSteer) > 1.0) {
+                    teacherSteer /= fabs(teacherSteer);
+                }
+            } else if (car->_pit != NULL) {
+                tdble dl, dw;
+                RtDistToPit(car, titaTrackDesc->getTorcsTrack(), &dl, &dw);
+                if (dl < 1.0f) {
+                    b5 = 1.0f;
+                }
+            }
+
+            double radiusNow = myc->dynpath->getRadius(myc->currentpathsegid);
+            if (fabs(radiusNow) > 1e-9) {
+                double omega = myc->getSpeed() / radiusNow;
+                teacherSteer += myc->STEER_D_CONTROLLER_GAIN * (omega - myc->getCarPtr()->_yaw_rate);
+            }
+
+            if (teacherSteer > 1.0) teacherSteer = 1.0;
+            if (teacherSteer < -1.0) teacherSteer = -1.0;
+            titaSteer = float(teacherSteer);
+
+            // Braking: same lookahead braking logic as Tita.
+            if (myc->currentseg->getKfriction() > 1e-9 && myc->CFRICTION > 1e-9) {
+                tdble brakecoeff = 1.0 / (2.0 * g * myc->currentseg->getKfriction() * myc->CFRICTION);
+                tdble brakespeed, brakedist;
+                tdble lookahead = 0.0;
+                int bi = myc->getCurrentSegId();
+
+                while (lookahead < brakecoeff * myc->getSpeedSqr()) {
+                    lookahead += myc->dynpath->getLength(bi);
+                    brakespeed = myc->getSpeedSqr() - myc->dynpath->getSpeedsqr(bi);
+                    if (brakespeed > 0.0) {
+                        tdble gm = titaTrackDesc->getSegmentPtr(myc->getCurrentSegId())->getKfriction()
+                                   * myc->CFRICTION
+                                   * titaTrackDesc->getSegmentPtr(myc->getCurrentSegId())->getKalpha();
+                        tdble qs = myc->dynpath->getSpeedsqr(bi);
+                        brakedist = brakespeed * (myc->mass / (2.0 * gm * g * myc->mass + qs * (gm * myc->ca + myc->cw)));
+
+                        if (brakedist > lookahead - myc->getWheelTrack()) {
+                            tdble qb = brakespeed * brakecoeff / brakedist;
+                            if (qb > b2) {
+                                b2 = qb;
+                            }
+                        }
+                    }
+                    bi = (bi + 1 + mpf->getnPathSeg()) % mpf->getnPathSeg();
+                }
+            }
+
+            if (myc->getSpeedSqr() > myc->dynpath->getSpeedsqr(myc->currentpathsegid) && myc->getSpeedSqr() > 1e-9) {
+                b1 = (myc->getSpeedSqr() - myc->dynpath->getSpeedsqr(myc->currentpathsegid)) / myc->getSpeedSqr();
+            }
+
+            // Avoid flying.
+            if (myc->getDeltaPitch() > myc->MAXALLOWEDPITCH && myc->getSpeed() > myc->FLYSPEED) {
+                b4 = 1.0;
+            }
+
+            // Brake if the car points away from the dynamic path.
+            if (myc->getSpeed() > myc->TURNSPEED && myc->tr_mode == 0) {
+                if (myc->derror > myc->PATHERR) {
+                    vec2d *cd = myc->getDir();
+                    vec2d *pd = myc->dynpath->getDir(myc->currentpathsegid);
+                    float zcross = cd->x * pd->y - cd->y * pd->x;
+                    if (zcross * myc->getErrorSgn() >= 0.0) {
+                        double toborder = MAX(1.0, myc->currentseg->getWidth() / 2.0
+                            - fabs(titaTrackDesc->distToMiddle(myc->getCurrentSegId(), myc->getCurrentPos())));
+                        b3 = (myc->getSpeed() / myc->STABLESPEED) * (myc->derror - myc->PATHERR) / toborder;
+                    }
+                }
+            }
+
+            // Anti-lock braking, copied from Tita with small zero-speed guards.
+            brake = (b1 > b2) ? b1 : b2;
+            if (brake < b3) brake = b3;
+
+            if (myc->getSpeed() > 1e-3) {
+                if (brake < b4) {
+                    brake = MIN(1.0, b4);
+                    tdble abs_mean = (car->_wheelSpinVel(REAR_LFT) + car->_wheelSpinVel(REAR_RGT))
+                                     * car->_wheelRadius(REAR_LFT) / myc->getSpeed();
+                    abs_mean /= 2.0;
+                    brake = brake * abs_mean;
+                } else {
+                    brake = MIN(1.0, brake);
+                    tdble abs_min = 1.0;
+                    for (int wi = 0; wi < 4; wi++) {
+                        tdble slip = car->_wheelSpinVel(wi) * car->_wheelRadius(wi) / myc->getSpeed();
+                        if (slip < abs_min) abs_min = slip;
+                    }
+                    brake = brake * abs_min;
+                }
+            } else {
+                brake = MIN(1.0, brake);
+            }
+
+            // Reduce brake value to the approximate normal force available on the wheels.
+            float weight = myc->mass * g;
+            float maxForce = weight + myc->ca * myc->MAX_SPEED * myc->MAX_SPEED;
+            float force = weight + myc->ca * myc->getSpeedSqr();
+            if (maxForce > 1e-9) {
+                brake = brake * MIN(1.0, force / maxForce);
+            }
+            if (b5 > 0.0f) {
+                brake = b5;
+            }
+
+            // Acceleration/brake execution logic from Tita, kept local as teacher action.
+            tdble cerror, cerrorh;
+            cerrorh = sqrt(car->_speed_x * car->_speed_x + car->_speed_y * car->_speed_y);
+            if (cerrorh > myc->TURNSPEED) {
+                cerror = fabs(car->_speed_x) / cerrorh;
+                if (cerror < 1e-3) cerror = 1e-3;
+            } else {
+                cerror = 1.0;
+            }
+
+            if (myc->tr_mode == 0) {
+                if (brake > 0.0) {
+                    myc->accel = 0.0;
+                    titaGas = 0.0f;
+                    titaBrake = float(brake * cerror);
+                } else {
+                    if (myc->getSpeedSqr() < myc->dynpath->getSpeedsqr(myc->getCurrentSegId())) {
+                        if (myc->accel < myc->ACCELLIMIT) {
+                            myc->accel += myc->ACCELINC;
+                        }
+                        titaGas = float(myc->accel / cerror);
+                    } else {
+                        if (myc->accel > 0.0) {
+                            myc->accel -= myc->ACCELINC;
+                        }
+                        myc->accel = MIN(myc->accel / cerror, shiftaccel / cerror);
+                        titaGas = float(myc->accel);
+                    }
+
+                    tdble slipspeed = myc->querySlipSpeed(car);
+                    if (slipspeed > myc->TCL_SLIP) {
+                        titaGas -= float(MIN((tdble)titaGas, (slipspeed - myc->TCL_SLIP) / myc->TCL_RANGE));
+                    }
+                    titaBrake = 0.0f;
+                }
+            }
+
+            if (titaGas < 0.0f) titaGas = 0.0f;
+            if (titaGas > 1.0f) titaGas = 1.0f;
+            if (titaBrake < 0.0f) titaBrake = 0.0f;
+            if (titaBrake > 1.0f) titaBrake = 1.0f;
+
+            titaValid = 1.0f;
+        }
+    }
+
     /**********************************************************************
      ****************** Building state string *****************************
      **********************************************************************/
 
+    // This is the observation in gym env.
     string stateString;
 
     stateString =  SimpleParser::stringify("angle", angle);
@@ -484,6 +789,25 @@ drive(int index, tCarElt* car, tSituation *s)
 	    stateString += SimpleParser::stringify("damage", car->_fakeDammage);
     stateString += SimpleParser::stringify("distFromStart", car->race.distFromStartLine);
     stateString += SimpleParser::stringify("distRaced", distRaced[index]);
+
+    stateString += SimpleParser::stringify("curv0",  curv0);
+    stateString += SimpleParser::stringify("curv25",  curv25);
+    stateString += SimpleParser::stringify("curv50",  curv50);
+    stateString += SimpleParser::stringify("curv75",  curv75);
+    stateString += SimpleParser::stringify("curv100", curv100);
+    stateString += SimpleParser::stringify("curv125", curv125);
+    stateString += SimpleParser::stringify("curv150", curv150);
+    stateString += SimpleParser::stringify("curv175", curv175);
+    stateString += SimpleParser::stringify("curv200", curv200);
+    stateString += SimpleParser::stringify("curv225", curv225);
+    stateString += SimpleParser::stringify("curv250", curv250);
+    stateString += SimpleParser::stringify("curv275", curv275);
+    
+    stateString += SimpleParser::stringify("titaLineTrackPos", titaLineTrackPos);
+    stateString += SimpleParser::stringify("titaSteer", titaSteer);
+    stateString += SimpleParser::stringify("titaGas", titaGas);
+    stateString += SimpleParser::stringify("titaBrake", titaBrake);
+    stateString += SimpleParser::stringify("titaValid", titaValid);
     stateString += SimpleParser::stringify("fuel", car->_fuel);
     stateString += SimpleParser::stringify("gear", car->_gear);
     stateString += SimpleParser::stringify("lastLapTime", float(car->_lastLapTime));
@@ -505,8 +829,9 @@ drive(int index, tCarElt* car, tSituation *s)
     stateString += SimpleParser::stringify("yaw", car->_yaw);
     stateString += SimpleParser::stringify("speedGlobalX", car->_speed_X);
     stateString += SimpleParser::stringify("speedGlobalY", car->_speed_Y);
-
-
+    stateString += SimpleParser::stringify("accelX", float(car->_accel_x));
+    stateString += SimpleParser::stringify("accelY", float(car->_accel_y));
+    stateString += SimpleParser::stringify("accelZ", float(car->_accel_z));
 
     char line[UDP_MSGLEN];
     sprintf(line,"%s",stateString.c_str());
@@ -551,7 +876,7 @@ if (RESTARTING[index]==0)
     FD_SET(listenSocket[index], &readSet);
     timeVal.tv_sec = 0;
     timeVal.tv_usec = UDP_TIMEOUT;
-    memset(line, 0x0,1000 );
+    memset(line, 0x0,UDP_MSGLEN );
 
     if (select(listenSocket[index]+1, &readSet, NULL, NULL, &timeVal))
     {
@@ -645,6 +970,7 @@ endrace(int index, tCarElt *car, tSituation *s)
         delete focusSens[index];
         focusSens[index] = NULL;
     }
+    cleanupTitaBot(index);
 }
 
 /* Called before the module is unloaded */
@@ -729,7 +1055,217 @@ if (curPosition==max_pos)
         delete oppSens[index];
         oppSens[index] = NULL;
     }
+    cleanupTitaBot(index);
     CLOSE(listenSocket[index]);
+}
+
+
+static void cleanupTitaBot(int index)
+{
+    if (index < 0 || index >= NBBOTS) {
+        return;
+    }
+
+    if (titaMyCar[index] != NULL) {
+        delete titaMyCar[index];
+        titaMyCar[index] = NULL;
+    }
+
+    if (titaOtherCars[index] != NULL) {
+        delete [] titaOtherCars[index];
+        titaOtherCars[index] = NULL;
+    }
+
+    titaCurrentTime[index] = 0.0;
+}
+
+static void cleanupTitaAll(void)
+{
+    for (int i = 0; i < NBBOTS; i++) {
+        cleanupTitaBot(i);
+    }
+
+    if (titaTrackDesc != NULL) {
+        delete titaTrackDesc;
+        titaTrackDesc = NULL;
+    }
+}
+
+
+static double segmentCurvature(const tTrackSeg* seg)
+{
+    if (seg == NULL) {
+        return 0.0;
+    }
+
+    if (seg->type == TR_STR) {
+        return 0.0;
+    }
+
+    if (seg->type == TR_LFT) {
+        return 1.0 / seg->radius;   // left curve positive
+    }
+
+    if (seg->type == TR_RGT) {
+        return -1.0 / seg->radius;  // right curve negative
+    }
+
+    return 0.0;
+}
+
+static double lookaheadCurvature(const tCarElt* car, double lookaheadDist)
+{
+    tTrackSeg* seg = car->_trkPos.seg;
+
+    if (seg == NULL) {
+        return 0.0;
+    }
+
+    double distanceLeft = lookaheadDist;
+    double remainingInSeg = seg->length - car->_trkPos.toStart;
+
+    double weightedCurvature = 0.0;
+    double totalDistance = 0.0;
+
+    while (distanceLeft > 0.0 && seg != NULL) {
+        double usableLength = remainingInSeg;
+
+        if (usableLength > distanceLeft) {
+            usableLength = distanceLeft;
+        }
+
+        double kappa = segmentCurvature(seg);
+
+        weightedCurvature += kappa * usableLength;
+        totalDistance += usableLength;
+
+        distanceLeft -= usableLength;
+
+        seg = seg->next;
+
+        if (seg != NULL) {
+            remainingInSeg = seg->length;
+        }
+    }
+
+    if (totalDistance <= 0.0) {
+        return 0.0;
+    }
+
+    return weightedCurvature / totalDistance;
+}
+
+static bool sampleTitaPathPoint(
+    MyCar* myc,
+    Pathfinder* mpf,
+    double lookaheadDist,
+    double* x,
+    double* y
+)
+{
+    if (myc == NULL || mpf == NULL || myc->dynpath == NULL || x == NULL || y == NULL) {
+        return false;
+    }
+
+    int n = mpf->getnPathSeg();
+    if (n <= 0) {
+        return false;
+    }
+
+    int segId = myc->currentpathsegid;
+    double distanceLeft = lookaheadDist;
+
+    if (distanceLeft < 0.0) {
+        distanceLeft = 0.0;
+    }
+
+    while (true) {
+        double segLength = myc->dynpath->getLength(segId);
+
+        if (segLength <= 1e-9) {
+            segId = (segId + 1) % n;
+            continue;
+        }
+
+        if (distanceLeft <= segLength) {
+            break;
+        }
+
+        distanceLeft -= segLength;
+        segId = (segId + 1) % n;
+    }
+
+    int nextId = (segId + 1) % n;
+
+    vec2d* p0 = myc->dynpath->getLoc(segId);
+    vec2d* p1 = myc->dynpath->getLoc(nextId);
+
+    if (p0 == NULL || p1 == NULL) {
+        return false;
+    }
+
+    double segLength = myc->dynpath->getLength(segId);
+    double t = 0.0;
+
+    if (segLength > 1e-9) {
+        t = distanceLeft / segLength;
+    }
+
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+
+    *x = p0->x + t * (p1->x - p0->x);
+    *y = p0->y + t * (p1->y - p0->y);
+
+    return true;
+}
+
+static double lookaheadTitaCurvatureSplineLike(
+    MyCar* myc,
+    Pathfinder* mpf,
+    double lookaheadDist
+)
+{
+    // Derivative step in meters.
+    // 2–5 m is usually good. Smaller = noisier, larger = smoother.
+    const double h = 3.0;
+
+    double xm, ym;
+    double x0, y0;
+    double xp, yp;
+
+    // Use points at s-h, s, s+h along the Tita/reference path.
+    if (!sampleTitaPathPoint(myc, mpf, lookaheadDist - h, &xm, &ym)) {
+        return 0.0;
+    }
+
+    if (!sampleTitaPathPoint(myc, mpf, lookaheadDist, &x0, &y0)) {
+        return 0.0;
+    }
+
+    if (!sampleTitaPathPoint(myc, mpf, lookaheadDist + h, &xp, &yp)) {
+        return 0.0;
+    }
+
+    // Since h is distance along the path, this approximates derivatives wrt arc length s.
+    double dx  = (xp - xm) / (2.0 * h);
+    double dy  = (yp - ym) / (2.0 * h);
+
+    double ddx = (xp - 2.0 * x0 + xm) / (h * h);
+    double ddy = (yp - 2.0 * y0 + ym) / (h * h);
+
+    double denom = pow(dx * dx + dy * dy, 1.5);
+    if (denom <= 1e-12) {
+        return 0.0;
+    }
+
+    double kappa = (dx * ddy - dy * ddx) / denom;
+
+    if (!isfinite(kappa)) {
+        return 0.0;
+    }
+
+    return kappa;
 }
 
 double normRand(double avg,double std)
@@ -747,4 +1283,3 @@ double normRand(double avg,double std)
 	    y2 = x2 * w;
 	    return y1*std + avg;
 }
-
