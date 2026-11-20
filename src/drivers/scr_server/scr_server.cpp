@@ -120,6 +120,16 @@ static double lookaheadTitaCurvatureSplineLike(MyCar* myc, Pathfinder* mpf, doub
 static void cleanupTitaBot(int index);
 static void cleanupTitaAll(void);
 
+// Lateral position of a global point in SCR trackPos units: 2 * toMiddle / width of the
+// asphalt, +1 on the left edge, -1 on the right edge. Tita's own TrackDesc cannot be used
+// for this: it widens corners with an inside kerb by 1.5 m, which shifts its middle and width.
+static float scrTrackPos(tCarElt* car, const vec2d* loc)
+{
+    tTrkLocPos p;
+    RtTrackGlobal2Local(car->_trkPos.seg, loc->x, loc->y, &p, TR_LPOS_MAIN);
+    return float(2.0 * p.toMiddle / p.seg->width);
+}
+
 /**** variables for UDP ***/
 static int listenSocket[NBBOTS];
 socklen_t clientAddressLength[NBBOTS];
@@ -525,10 +535,9 @@ drive(int index, tCarElt* car, tSituation *s)
     float curv275 = 0.0f;
 
     // Tita racing-line observations.
-    // trackPos convention matches SCR: normalized lateral position, about [-1, +1],
-    // positive to the right of the center line.
-    float titaLineTrackPos = 0.0f;       // Tita path at current path segment, normalized.
-    float titaTargetTrackPos = 0.0f;     // Tita steering target ahead, normalized.
+    // Positions are in SCR trackPos units (see scrTrackPos): +1 left edge, -1 right edge.
+    float titaLineTrackPos = 0.0f;       // Tita path at current path segment.
+    float titaTargetTrackPos = 0.0f;     // Tita steering target ahead.
     float titaLineError = 0.0f;          // current SCR trackPos - titaLineTrackPos.
     float titaTargetAngle = 0.0f;        // angle from car yaw to Tita target point [rad].
     float titaPathCurvature = 0.0f;      // curvature of Tita dynamic path at current segment [1/m].
@@ -581,11 +590,8 @@ drive(int index, tCarElt* car, tSituation *s)
         double targetWidth = titaTrackDesc->getSegmentPtr(targetId)->getWidth();
 
         if (lineWidth > 0.0 && targetWidth > 0.0) {
-            double lineMeters = titaTrackDesc->distToMiddle(curId, lineLoc);
-            double targetMeters = titaTrackDesc->distToMiddle(targetId, targetLoc);
-
-            titaLineTrackPos = float(2.0 * lineMeters / lineWidth);
-            titaTargetTrackPos = float(2.0 * targetMeters / targetWidth);
+            titaLineTrackPos = scrTrackPos(car, lineLoc);
+            titaTargetTrackPos = scrTrackPos(car, targetLoc);
             titaLineError = dist_to_middle - titaLineTrackPos;
 
             titaTargetAngle = float(atan2(targetLoc->y - car->_pos_Y, targetLoc->x - car->_pos_X) - car->_yaw);
