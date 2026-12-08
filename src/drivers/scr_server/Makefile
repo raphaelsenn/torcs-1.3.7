@@ -44,3 +44,11 @@ trackdesc.o: ../tita/trackdesc.cpp ../tita/trackdesc.h ../tita/berniw.h
 
 spline.o: ../tita/spline.cpp ../tita/spline.h
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TITA_INC) -c ../tita/spline.cpp -o spline.o
+
+
+# tita sources live in ../tita – generate dependencies from there
+TITA_SRC = mycar.cpp pathfinder.cpp trackdesc.cpp spline.cpp
+
+.depend:
+	$(CPP) $(INCFLAGS) -I../tita $(CFLAGSD) $(COMPILFLAGS) \
+	  $(filter-out $(TITA_SRC),$(SOURCES)) $(addprefix ../tita/,$(TITA_SRC)) > .depend
